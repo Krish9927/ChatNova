@@ -3,6 +3,7 @@ import axios from "axios";
 export const axiosInstance = axios.create({
   baseURL: import.meta.env.MODE === "development" ? "http://localhost:3000/api" : "/api",
   withCredentials: true,
+  timeout: 15000, // 15 seconds — prevents infinite spinner if server hangs
 });
 
 // Auto-logout when the server rejects our token (e.g. session invalidated by a new login elsewhere)

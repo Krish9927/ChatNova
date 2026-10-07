@@ -59,15 +59,47 @@ export const getMessagesByUserId = async (req, res) => {
       });
     }
 
-    const { rows } = await pool.query(
-      `SELECT * FROM dm_messages
-       WHERE (sender_id = $1 AND receiver_id = $2)
-          OR (sender_id = $2 AND receiver_id = $1)
-       ORDER BY created_at ASC`,
-      [myId, otherId]
-    );
+    // Cursor-based pagination — ?before=<ISO timestamp>
+    // Fetch the 30 messages immediately before the cursor, ordered ascending for UI.
+    // On first load (no cursor) returns the latest 30 messages.
+    const { before } = req.query;
+    const LIMIT = 30;
 
-    res.status(200).json(rows.map(rowToMessage));
+    let rows;
+    if (before) {
+      ({ rows } = await pool.query(
+        `SELECT * FROM (
+           SELECT * FROM dm_messages
+           WHERE (sender_id = $1 AND receiver_id = $2)
+              OR (sender_id = $2 AND receiver_id = $1)
+             AND created_at < $3
+           ORDER BY created_at DESC
+           LIMIT $4
+         ) sub
+         ORDER BY created_at ASC`,
+        [myId, otherId, before, LIMIT]
+      ));
+    } else {
+      ({ rows } = await pool.query(
+        `SELECT * FROM (
+           SELECT * FROM dm_messages
+           WHERE (sender_id = $1 AND receiver_id = $2)
+              OR (sender_id = $2 AND receiver_id = $1)
+           ORDER BY created_at DESC
+           LIMIT $3
+         ) sub
+         ORDER BY created_at ASC`,
+        [myId, otherId, LIMIT]
+      ));
+    }
+
+    // nextCursor is the oldest message's created_at — client passes it as ?before= next time
+    const nextCursor = rows.length === LIMIT ? rows[0].created_at : null;
+
+    res.status(200).json({
+      messages: rows.map(rowToMessage),
+      nextCursor,
+    });
   } catch (error) {
     console.error("Error in getMessagesByUserId:", error.message);
     res.status(500).json({ error: "Internal server error" });

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import { useAuthStore } from "../store/useAuthStore";
 import { useGroupStore } from "../store/useGroupStore";
 import { useChatStore } from "../store/useChatStore";
@@ -15,6 +15,7 @@ function GroupChatContainer() {
         selectedGroup, groupMessages, isGroupMessagesLoading,
         fetchGroupMessages, sendGroupMessage, sendGroupAudioMessage,
         addMembers, removeMember, deleteGroup,
+        loadMoreGroupMessages, isLoadingMoreGroup, groupNextCursor,
     } = useGroupStore();
     const { allContacts, getAllContacts } = useChatStore();
     const { getLang, translateMessages, getTranslated, isTranslating } = useTranslationStore();
@@ -27,6 +28,8 @@ function GroupChatContainer() {
     const fileInputRef = useRef(null);
     const messagesContainerRef = useRef(null);
     const isInitialLoad = useRef(true);
+    // Track scroll height before prepending so we can restore position after
+    const prevScrollHeightRef = useRef(null);
 
     const isAdmin = selectedGroup?.admin?._id === authUser?._id ||
         selectedGroup?.admin === authUser?._id;
@@ -82,6 +85,31 @@ function GroupChatContainer() {
             el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
         }
     }, [groupMessages, isGroupMessagesLoading]);
+
+    // Scroll-to-top → load older messages
+    const handleScroll = useCallback(() => {
+        const el = messagesContainerRef.current;
+        if (!el || isLoadingMoreGroup || !groupNextCursor) return;
+        if (el.scrollTop <= 60) {
+            prevScrollHeightRef.current = el.scrollHeight;
+            loadMoreGroupMessages();
+        }
+    }, [isLoadingMoreGroup, groupNextCursor, loadMoreGroupMessages]);
+
+    useEffect(() => {
+        const el = messagesContainerRef.current;
+        if (!el) return;
+        el.addEventListener("scroll", handleScroll);
+        return () => el.removeEventListener("scroll", handleScroll);
+    }, [handleScroll]);
+
+    // Restore scroll position after older messages are prepended
+    useEffect(() => {
+        const el = messagesContainerRef.current;
+        if (!el || prevScrollHeightRef.current === null) return;
+        el.scrollTop = el.scrollHeight - prevScrollHeightRef.current;
+        prevScrollHeightRef.current = null;
+    }, [groupMessages.length]);
 
     const handleSend = (e) => {
         e.preventDefault();
@@ -245,56 +273,70 @@ function GroupChatContainer() {
                 ) : groupMessages.length === 0 ? (
                     <p className="text-center text-slate-500 text-sm">No messages yet. Say hello!</p>
                 ) : (
-                    groupMessages.map((msg) => {
-                        const isMine = (msg.senderId?._id || msg.senderId) === authUser?._id;
-                        const sender = msg.senderId;
+                    <>
+                        {/* Load more indicator at top */}
+                        {isLoadingMoreGroup && (
+                            <div className="flex justify-center py-2">
+                                <span className="text-xs text-slate-400 animate-pulse">Loading older messages…</span>
+                            </div>
+                        )}
+                        {/* End of history */}
+                        {!groupNextCursor && groupMessages.length > 0 && !isGroupMessagesLoading && (
+                            <div className="flex justify-center py-2">
+                                <span className="text-xs text-slate-500">No more messages</span>
+                            </div>
+                        )}
+                        {groupMessages.map((msg) => {
+                            const isMine = (msg.senderId?._id || msg.senderId) === authUser?._id;
+                            const sender = msg.senderId;
 
-                        // translate received text messages (not your own)
-                        const displayText = (!isMine && msg.text && targetLang !== "default")
-                            ? getTranslated(msg._id, msg.text, targetLang)
-                            : msg.text;
-                        const translatingNow = !isMine && isTranslating(msg._id, targetLang);
+                            // translate received text messages (not your own)
+                            const displayText = (!isMine && msg.text && targetLang !== "default")
+                                ? getTranslated(msg._id, msg.text, targetLang)
+                                : msg.text;
+                            const translatingNow = !isMine && isTranslating(msg._id, targetLang);
 
-                        return (
-                            <div key={msg._id} className={`flex gap-2 ${isMine ? "flex-row-reverse" : "flex-row"}`}>
-                                {!isMine && (
-                                    <img
-                                        src={sender?.profilePic || "/avatar.png"}
-                                        className="w-7 h-7 rounded-full object-cover self-end shrink-0"
-                                        alt=""
-                                    />
-                                )}
-                                <div className={`max-w-xs lg:max-w-md flex flex-col ${isMine ? "items-end" : "items-start"}`}>
+                            return (
+                                <div key={msg._id} className={`flex gap-2 ${isMine ? "flex-row-reverse" : "flex-row"}`}>
                                     {!isMine && (
-                                        <span className="text-xs text-cyan-400 mb-1 ml-1">{sender?.username}</span>
+                                        <img
+                                            src={sender?.profilePic || "/avatar.png"}
+                                            className="w-7 h-7 rounded-full object-cover self-end shrink-0"
+                                            alt=""
+                                        />
                                     )}
-                                    <div className={`rounded-2xl px-3 py-2 ${isMine ? "bg-cyan-500 text-white" : "bg-[#1a3a5c]/90 text-slate-100"}`}>
-                                        {msg.image && (
-                                            <img src={msg.image} className="rounded-lg h-48 object-cover mb-1" alt="" />
+                                    <div className={`max-w-xs lg:max-w-md flex flex-col ${isMine ? "items-end" : "items-start"}`}>
+                                        {!isMine && (
+                                            <span className="text-xs text-cyan-400 mb-1 ml-1">{sender?.username}</span>
                                         )}
-                                        {msg.audio && (
-                                            <AudioMessagePlayer src={msg.audio} isMine={isMine} />
-                                        )}
-                                        {msg.sticker && (
-                                            <span className="text-5xl leading-none block">{msg.sticker}</span>
-                                        )}
-                                        {msg.text && (
-                                            <p className={`text-sm ${translatingNow ? "opacity-50" : ""}`}>
-                                                {displayText}
-                                            </p>
-                                        )}
-                                        {/* original text hint when translated */}
-                                        {!isMine && targetLang !== "default" && msg.text && displayText !== msg.text && (
-                                            <p className="text-xs mt-1 opacity-50 italic">
-                                                Original: {msg.text}
-                                            </p>
-                                        )}
-                                        <p className="text-xs mt-1 opacity-60 text-right">{formatTime(msg.createdAt)}</p>
+                                        <div className={`rounded-2xl px-3 py-2 ${isMine ? "bg-cyan-500 text-white" : "bg-[#1a3a5c]/90 text-slate-100"}`}>
+                                            {msg.image && (
+                                                <img src={msg.image} className="rounded-lg h-48 object-cover mb-1" alt="" />
+                                            )}
+                                            {msg.audio && (
+                                                <AudioMessagePlayer src={msg.audio} isMine={isMine} />
+                                            )}
+                                            {msg.sticker && (
+                                                <span className="text-5xl leading-none block">{msg.sticker}</span>
+                                            )}
+                                            {msg.text && (
+                                                <p className={`text-sm ${translatingNow ? "opacity-50" : ""}`}>
+                                                    {displayText}
+                                                </p>
+                                            )}
+                                            {/* original text hint when translated */}
+                                            {!isMine && targetLang !== "default" && msg.text && displayText !== msg.text && (
+                                                <p className="text-xs mt-1 opacity-50 italic">
+                                                    Original: {msg.text}
+                                                </p>
+                                            )}
+                                            <p className="text-xs mt-1 opacity-60 text-right">{formatTime(msg.createdAt)}</p>
+                                        </div>
                                     </div>
                                 </div>
-                            </div>
-                        );
-                    })
+                            );
+                        })}
+                    </>
                 )}
             </div>
 

@@ -235,10 +235,36 @@ export const getGroupMessages = async (req, res) => {
         const isMember = group.members.some((m) => m.toString() === req.user._id.toString());
         if (!isMember) return res.status(403).json({ message: "Not a member" });
 
-        const { rows } = await pool.query(
-            `SELECT * FROM dm_messages WHERE group_id = $1 ORDER BY created_at ASC`,
-            [req.params.id]
-        );
+        // Cursor-based pagination — ?before=<ISO timestamp>
+        // Fetch the 30 messages immediately before the cursor, ordered ascending for UI.
+        // On first load (no cursor) returns the latest 30 messages.
+        const { before } = req.query;
+        const LIMIT = 30;
+
+        let rows;
+        if (before) {
+            ({ rows } = await pool.query(
+                `SELECT * FROM (
+                   SELECT * FROM dm_messages
+                   WHERE group_id = $1 AND created_at < $2
+                   ORDER BY created_at DESC
+                   LIMIT $3
+                 ) sub
+                 ORDER BY created_at ASC`,
+                [req.params.id, before, LIMIT]
+            ));
+        } else {
+            ({ rows } = await pool.query(
+                `SELECT * FROM (
+                   SELECT * FROM dm_messages
+                   WHERE group_id = $1
+                   ORDER BY created_at DESC
+                   LIMIT $2
+                 ) sub
+                 ORDER BY created_at ASC`,
+                [req.params.id, LIMIT]
+            ));
+        }
 
         // Fetch sender profiles from MongoDB for the populated shape
         const User = (await import("../models/User.js")).default;
@@ -246,8 +272,15 @@ export const getGroupMessages = async (req, res) => {
         const senders = await User.find({ _id: { $in: senderIds } }).select("username profilePic");
         const senderMap = Object.fromEntries(senders.map((s) => [s._id.toString(), s]));
 
-        res.status(200).json(rows.map((r) => rowToGroupMessage(r, senderMap[r.sender_id])));
+        // nextCursor is the oldest message's created_at — client passes it as ?before= next time
+        const nextCursor = rows.length === LIMIT ? rows[0].created_at : null;
+
+        res.status(200).json({
+            messages: rows.map((r) => rowToGroupMessage(r, senderMap[r.sender_id])),
+            nextCursor,
+        });
     } catch (err) {
+        console.error("getGroupMessages error:", err.message);
         res.status(500).json({ message: "Internal server error" });
     }
 };
@@ -300,7 +333,7 @@ export const sendGroupMessage = async (req, res) => {
                             memberId.toString(),
                             senderId,
                             `[Group: ${group.name}] ${text || "📷 Image"}`
-                        ).catch(() => {});
+                        ).catch(() => { });
                     }
                 })
         );
@@ -359,7 +392,7 @@ export const sendGroupAudioMessage = async (req, res) => {
                             memberId.toString(),
                             senderId,
                             `[Group: ${group.name}] 🎵 Audio message`
-                        ).catch(() => {});
+                        ).catch(() => { });
                     }
                 })
         );

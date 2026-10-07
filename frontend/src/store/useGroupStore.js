@@ -45,6 +45,8 @@ export const useGroupStore = create((set, get) => ({
     groupMessages: [],
     isGroupsLoading: false,
     isGroupMessagesLoading: false,
+    isLoadingMoreGroup: false,    // true while fetching older pages
+    groupNextCursor: null,        // ISO timestamp — null means no more pages
     // unread group counts: { [groupId]: count }
     unreadGroup: {},
 
@@ -53,10 +55,10 @@ export const useGroupStore = create((set, get) => ({
             set((s) => {
                 const unreadGroup = { ...s.unreadGroup };
                 delete unreadGroup[group._id];
-                return { selectedGroup: group, groupMessages: [], unreadGroup };
+                return { selectedGroup: group, groupMessages: [], groupNextCursor: null, unreadGroup };
             });
         } else {
-            set({ selectedGroup: group, groupMessages: [] });
+            set({ selectedGroup: group, groupMessages: [], groupNextCursor: null });
         }
     },
 
@@ -169,14 +171,40 @@ export const useGroupStore = create((set, get) => ({
 
     // ── Fetch group messages ──────────────────────────────────────────────────
     fetchGroupMessages: async (groupId) => {
-        set({ isGroupMessagesLoading: true });
+        set({ isGroupMessagesLoading: true, groupMessages: [], groupNextCursor: null });
         try {
             const res = await axiosInstance.get(`/groups/${groupId}/messages`);
-            set({ groupMessages: res.data });
+            set({ groupMessages: res.data.messages, groupNextCursor: res.data.nextCursor });
         } catch (err) {
             toast.error(err.response?.data?.message || "Could not load messages");
         } finally {
             set({ isGroupMessagesLoading: false });
+        }
+    },
+
+    // Load the next page of older group messages (prepend to top)
+    loadMoreGroupMessages: async () => {
+        const { selectedGroup, groupNextCursor, isLoadingMoreGroup } = get();
+        if (!selectedGroup || !groupNextCursor || isLoadingMoreGroup) return;
+
+        set({ isLoadingMoreGroup: true });
+        try {
+            const res = await axiosInstance.get(
+                `/groups/${selectedGroup._id}/messages?before=${encodeURIComponent(groupNextCursor)}`
+            );
+            set((s) => ({
+                groupMessages: [
+                    ...res.data.messages.filter(
+                        (m) => !s.groupMessages.some((existing) => existing._id === m._id)
+                    ),
+                    ...s.groupMessages,
+                ],
+                groupNextCursor: res.data.nextCursor,
+            }));
+        } catch (err) {
+            toast.error(err.response?.data?.message || "Could not load older messages");
+        } finally {
+            set({ isLoadingMoreGroup: false });
         }
     },
 

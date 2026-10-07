@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useCallback } from "react";
 import { useAuthStore } from "../store/useAuthStore";
 import { useChatStore } from "../store/useChatStore";
 import { useTranslationStore } from "../store/useTranslationStore";
@@ -13,12 +13,15 @@ function ChatContainer() {
     selectedUser, getMessagesByUserId, messages,
     isMessagesLoading, subscribeToMessages, unsubscribeFromMessages,
     subscribeToTyping, unsubscribeFromTyping, typingUsers,
+    loadMoreMessages, isLoadingMore, nextCursor,
   } = useChatStore();
   const { authUser } = useAuthStore();
   // Subscribe to cache so component re-renders when translations finish
   const { getLang, getTranslated, isTranslating, cache } = useTranslationStore();
   const messagesContainerRef = useRef(null);
   const isInitialLoad = useRef(true);
+  // Track scroll height before prepending so we can restore position after
+  const prevScrollHeightRef = useRef(null);
 
   const targetLang = selectedUser ? getLang(selectedUser._id) : "default";
 
@@ -42,6 +45,33 @@ function ChatContainer() {
       unsubscribeFromTyping();
     };
   }, [selectedUser, getMessagesByUserId, subscribeToMessages, unsubscribeFromMessages, subscribeToTyping, unsubscribeFromTyping]);
+
+  // Scroll-to-top → load older messages
+  const handleScroll = useCallback(() => {
+    const el = messagesContainerRef.current;
+    if (!el || isLoadingMore || !nextCursor) return;
+    if (el.scrollTop <= 60) {
+      // snapshot scroll height before prepend so we can restore position
+      prevScrollHeightRef.current = el.scrollHeight;
+      loadMoreMessages();
+    }
+  }, [isLoadingMore, nextCursor, loadMoreMessages]);
+
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    el.addEventListener("scroll", handleScroll);
+    return () => el.removeEventListener("scroll", handleScroll);
+  }, [handleScroll]);
+
+  // After older messages are prepended, restore scroll position so the
+  // user stays at the same message they were reading (no jump to top)
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (!el || prevScrollHeightRef.current === null) return;
+    el.scrollTop = el.scrollHeight - prevScrollHeightRef.current;
+    prevScrollHeightRef.current = null;
+  }, [messages.length]);
 
   useEffect(() => {
     if (targetLang !== "default" && messages.length > 0) {
@@ -95,6 +125,18 @@ function ChatContainer() {
             <NoChatHistoryPlaceholder name={selectedUser?.fullName ?? ""} />
           ) : (
             <div className="max-w-3xl mx-auto space-y-1">
+              {/* Load more indicator — shown at top while fetching older pages */}
+              {isLoadingMore && (
+                <div className="flex justify-center py-2">
+                  <span className="text-xs text-slate-400 animate-pulse">Loading older messages…</span>
+                </div>
+              )}
+              {/* End of history indicator — no more pages */}
+              {!nextCursor && messages.length > 0 && !isMessagesLoading && (
+                <div className="flex justify-center py-2">
+                  <span className="text-xs text-slate-500">No more messages</span>
+                </div>
+              )}
               {messages.map((msg) => {
                 const isMine = msg.senderId === authUser?._id;
                 const displayText = (!isMine && msg.text && targetLang !== "default")

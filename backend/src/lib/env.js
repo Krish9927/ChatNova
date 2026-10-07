@@ -24,6 +24,34 @@ export const ENV = {
     SMTP_PORT: process.env.SMTP_PORT,
     SMTP_USER: process.env.SMTP_USER,
     SMTP_PASS: process.env.SMTP_PASS,
+};
+
+// ── Startup environment check ──────────────────────────────────────────────
+// Log which critical variables are missing so Render logs surface problems
+// immediately rather than hanging silently.
+const REQUIRED = [
+    "MONGO_URI",
+    "JWT_SECRET",
+    "DATABASE_URL",
+    "REDIS_URL",
+    "CLIENT_URL",
+];
+
+const missing = REQUIRED.filter((key) => !process.env[key]);
+if (missing.length > 0) {
+    console.error("[env] ⚠️  Missing required environment variables:", missing.join(", "));
+}
+
+const OPTIONAL_WARN = [
+    "GMAIL_USER",
+    "GMAIL_APP_PASSWORD",
+    "ARCJET_KEY",
+    "CLOUDINARY_CLOUD_NAME",
+];
+
+const missingOptional = OPTIONAL_WARN.filter((key) => !process.env[key]);
+if (missingOptional.length > 0) {
+    console.warn("[env] ⚠️  Missing optional environment variables (some features will be degraded):", missingOptional.join(", "));
 }
 
 

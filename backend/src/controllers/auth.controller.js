@@ -57,7 +57,12 @@ export const signup = async (req, res) => {
         });
         await newUser.save();
 
-        await sendOtpEmail(email, fullName, otp, "verify");
+        // Fire-and-forget: don't block the response waiting for email delivery.
+        // If SMTP is slow or misconfigured on the server, the user should still
+        // get an immediate 201 — not spin forever waiting for Gmail.
+        sendOtpEmail(email, fullName, otp, "verify").catch((err) => {
+            console.error("[signup] OTP email failed to send:", err.message);
+        });
 
         res.status(201).json({
             message: "OTP sent to your email. Please verify to continue.",
@@ -133,7 +138,9 @@ export const resendVerifyOtp = async (req, res) => {
         user.verifyOtpExpiry = new Date(Date.now() + OTP_TTL);
         await user.save();
 
-        await sendOtpEmail(email, user.username, otp, "verify");
+        sendOtpEmail(email, user.username, otp, "verify").catch((err) => {
+            console.error("[resendVerifyOtp] OTP email failed to send:", err.message);
+        });
         res.status(200).json({ message: "OTP resent successfully" });
     } catch (error) {
         console.error("Error in resendVerifyOtp:", error);
@@ -157,7 +164,9 @@ export const forgotPassword = async (req, res) => {
         user.resetOtpExpiry = new Date(Date.now() + OTP_TTL);
         await user.save();
 
-        await sendOtpEmail(email, user.username, otp, "reset");
+        sendOtpEmail(email, user.username, otp, "reset").catch((err) => {
+            console.error("[forgotPassword] OTP email failed to send:", err.message);
+        });
         res.status(200).json({ message: "If that email exists, an OTP has been sent." });
     } catch (error) {
         console.error("Error in forgotPassword:", error);

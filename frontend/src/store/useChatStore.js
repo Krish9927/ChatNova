@@ -57,6 +57,8 @@ export const useChatStore = create((set, get) => ({
   selectedUser: null,
   isUsersLoading: false,
   isMessagesLoading: false,
+  isLoadingMore: false,       // true while fetching older pages
+  nextCursor: null,           // ISO timestamp — null means no more pages
   isSoundEnabled: localStorage.getItem("isSoundEnabled") === "true",
   // unread DM counts: { [senderId]: count }
   unreadDM: {},
@@ -71,15 +73,15 @@ export const useChatStore = create((set, get) => ({
   setActiveTab: (tab) => set({ activeTab: tab }),
 
   setSelectedUser: (selectedUser) => {
-    // clear unread count for this user when opening the chat
+    // clear unread count, messages, and cursor when switching conversations
     if (selectedUser) {
       set((s) => {
         const unreadDM = { ...s.unreadDM };
         delete unreadDM[selectedUser._id];
-        return { selectedUser, unreadDM };
+        return { selectedUser, unreadDM, messages: [], nextCursor: null };
       });
     } else {
-      set({ selectedUser });
+      set({ selectedUser, messages: [], nextCursor: null });
     }
   },
 
@@ -131,15 +133,15 @@ export const useChatStore = create((set, get) => ({
 
   getMessagesByUserId: async (userId) => {
     if (!userId) return;
-    set({ isMessagesLoading: true });
+    set({ isMessagesLoading: true, messages: [], nextCursor: null });
     try {
       const res = await axiosInstance.get(`/messages/${userId}`);
-      set({ messages: res.data });
+      set({ messages: res.data.messages, nextCursor: res.data.nextCursor });
     } catch (error) {
       if (error.response?.status === 404) {
         // The user no longer exists (deleted + re-registered with new _id).
         // Close the chat panel and remove the stale contact from the friends list.
-        set({ selectedUser: null, messages: [] });
+        set({ selectedUser: null, messages: [], nextCursor: null });
         // Lazily import to avoid circular dependency
         import("./useFriendStore").then(({ useFriendStore }) => {
           useFriendStore.getState().removeFriendById(userId);
@@ -151,6 +153,34 @@ export const useChatStore = create((set, get) => ({
       }
     } finally {
       set({ isMessagesLoading: false });
+    }
+  },
+
+  // Load the next page of older messages (prepend to top)
+  loadMoreMessages: async () => {
+    const { selectedUser, nextCursor, isLoadingMore } = get();
+    if (!selectedUser || !nextCursor || isLoadingMore) return;
+
+    set({ isLoadingMore: true });
+    try {
+      const res = await axiosInstance.get(
+        `/messages/${selectedUser._id}?before=${encodeURIComponent(nextCursor)}`
+      );
+      set((s) => ({
+        // prepend older messages, deduplicate by _id just in case
+        messages: [
+          ...res.data.messages.filter(
+            (m) => !s.messages.some((existing) => existing._id === m._id)
+          ),
+          ...s.messages,
+        ],
+        nextCursor: res.data.nextCursor,
+      }));
+    } catch (error) {
+      const msg = error?.response?.data?.message || "Could not load older messages";
+      toast.error(msg);
+    } finally {
+      set({ isLoadingMore: false });
     }
   },
 
