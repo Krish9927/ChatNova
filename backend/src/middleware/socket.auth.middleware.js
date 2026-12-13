@@ -2,48 +2,42 @@ import jwt from "jsonwebtoken";
 import User from "../models/User.js";
 import { ENV } from "../lib/env.js";
 
+// Runs before every WebSocket connection is accepted
+// Same logic as protectedRoute (HTTP) but for Socket.io connections
+// If this fails, the socket is rejected and the client never connects
 export const socketAuthMiddleware = async (socket, next) => {
   try {
-    // extract token from http-only cookies
+    // the browser automatically sends cookies with the socket handshake request
+    // we parse the cookie string manually to extract the JWT value
     const token = socket.handshake.headers.cookie
       ?.split("; ")
       .find((row) => row.startsWith("jwt="))
       ?.split("=")[1];
 
-    if (!token) {
-      console.log("Socket connection rejected: No token provided");
-      return next(new Error("Unauthorized - No Token Provided"));
-    }
+    if (!token) return next(new Error("Unauthorized - No Token Provided"));
 
-    // verify the token
+    // verify the token — throws if expired or tampered
     const decoded = jwt.verify(token, ENV.JWT_SECRET);
-    if (!decoded) {
-      console.log("Socket connection rejected: Invalid token");
-      return next(new Error("Unauthorized - Invalid Token"));
-    }
+    if (!decoded) return next(new Error("Unauthorized - Invalid Token"));
 
-    // find the user fromdb
+    // confirm the user still exists in the database
     const user = await User.findById(decoded.userId).select("-password");
-    if (!user) {
-      console.log("Socket connection rejected: User not found");
-      return next(new Error("User not found"));
-    }
+    if (!user) return next(new Error("User not found"));
 
-    // attach user info to socket
-    socket.user = user;
-    socket.userId = user._id.toString();
-
-    // single-session enforcement — reject connections carrying a stale token
+    // single-session check — same as protectedRoute
+    // if this user logged in on another device, tokenVersion will have incremented
+    // and this old socket connection will be rejected
     if (decoded.tokenVersion !== user.tokenVersion) {
-      console.log(`Socket connection rejected: stale tokenVersion for user ${user.username}`);
       return next(new Error("Unauthorized - Session expired. Please log in again."));
     }
 
-    console.log(`Socket authenticated for user: ${user.username} (${user._id})`);
+    // attach user data to the socket object
+    // controllers and event handlers access this via socket.user and socket.userId
+    socket.user = user;
+    socket.userId = user._id.toString();
 
-    next();
+    next(); // connection is approved
   } catch (error) {
-    console.log("Error in socket authentication:", error.message);
     next(new Error("Unauthorized - Authentication failed"));
   }
 };

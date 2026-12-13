@@ -1,20 +1,19 @@
-/*
- * CHANGED: group.controller.js
- * - Migrated group message storage from MongoDB → PostgreSQL (dm_messages table)
- * - Fixed all getReceiverSocketId() calls — now properly awaited (was returning Promise)
- * - Group metadata (Group model) stays in MongoDB — document storage is correct for that
- */
 import Group from "../models/Group.js";
 import pool from "../lib/pg.js";
 import cloudinary from "../lib/cloudinary.js";
 import { io, getReceiverSocketId } from "../lib/socket.js";
 import { sendMessageEmailIfNeeded } from "../lib/notificationHelper.js";
 
-// Map PostgreSQL row → frontend-expected shape
-// Mimics the old Mongoose populated shape so no frontend changes needed
+// ─── HELPER ───────────────────────────────────────────────────────────────────
+
+// Group messages are stored in PostgreSQL (dm_messages table, group_id column)
+// but group metadata (name, members, admin) lives in MongoDB (Group model)
+// this function maps a PostgreSQL row to the shape the frontend expects
 function rowToGroupMessage(row, senderUser = null) {
     return {
         _id: row.id,
+        // if we fetched the sender profile from MongoDB, attach the full object
+        // otherwise fall back to just the ID so the frontend doesn't break
         senderId: senderUser || { _id: row.sender_id },
         groupId: row.group_id,
         text: row.text,
@@ -26,7 +25,9 @@ function rowToGroupMessage(row, senderUser = null) {
     };
 }
 
-// ── Create group ──────────────────────────────────────────────────────────────
+// ─── CREATE GROUP ─────────────────────────────────────────────────────────────
+
+// Creates a new group, saves it to MongoDB, then notifies all members via socket
 export const createGroup = async (req, res) => {
     try {
         const { name, description, memberIds } = req.body;
@@ -34,6 +35,7 @@ export const createGroup = async (req, res) => {
 
         if (!name?.trim()) return res.status(400).json({ message: "Group name is required" });
 
+        // use a Set to remove any duplicate IDs, and always include the creator as a member
         const uniqueMembers = [...new Set([adminId.toString(), ...(memberIds || [])])];
 
         const group = new Group({
@@ -44,11 +46,12 @@ export const createGroup = async (req, res) => {
         });
         await group.save();
 
+        // populate member and admin profiles so the frontend can show names and avatars
         const populated = await Group.findById(group._id)
             .populate("members", "-password")
             .populate("admin", "-password");
 
-        // notify all members via socket (await the async Redis lookup)
+        // notify every member in real time so the group appears in their sidebar immediately
         await Promise.all(
             uniqueMembers.map(async (memberId) => {
                 const socketId = await getReceiverSocketId(memberId);
@@ -63,20 +66,24 @@ export const createGroup = async (req, res) => {
     }
 };
 
-// ── Get my groups ─────────────────────────────────────────────────────────────
+// ─── GET MY GROUPS ────────────────────────────────────────────────────────────
+
+// Returns all groups the logged-in user belongs to, sorted by most recently active
 export const getMyGroups = async (req, res) => {
     try {
         const groups = await Group.find({ members: req.user._id })
             .populate("members", "-password")
             .populate("admin", "-password")
-            .sort({ updatedAt: -1 });
+            .sort({ updatedAt: -1 }); // most recently updated group appears first
         res.status(200).json(groups);
     } catch (err) {
         res.status(500).json({ message: "Internal server error" });
     }
 };
 
-// ── Get single group ──────────────────────────────────────────────────────────
+// ─── GET SINGLE GROUP ─────────────────────────────────────────────────────────
+
+// Returns one group's details — only accessible to members of that group
 export const getGroup = async (req, res) => {
     try {
         const group = await Group.findById(req.params.id)
@@ -84,6 +91,7 @@ export const getGroup = async (req, res) => {
             .populate("admin", "-password");
         if (!group) return res.status(404).json({ message: "Group not found" });
 
+        // security check — non-members cannot view group info
         const isMember = group.members.some((m) => m._id.toString() === req.user._id.toString());
         if (!isMember) return res.status(403).json({ message: "Not a member" });
 
@@ -93,11 +101,16 @@ export const getGroup = async (req, res) => {
     }
 };
 
-// ── Update group (admin only) ─────────────────────────────────────────────────
+// ─── UPDATE GROUP ─────────────────────────────────────────────────────────────
+
+// Allows the admin to update the group name, description, or avatar
+// Notifies all members in real time after saving
 export const updateGroup = async (req, res) => {
     try {
         const group = await Group.findById(req.params.id);
         if (!group) return res.status(404).json({ message: "Group not found" });
+
+        // only the admin can make changes
         if (group.admin.toString() !== req.user._id.toString())
             return res.status(403).json({ message: "Only admin can update group" });
 
@@ -105,6 +118,7 @@ export const updateGroup = async (req, res) => {
         if (name) group.name = name.trim();
         if (description !== undefined) group.description = description.trim();
         if (avatar) {
+            // upload new group avatar to Cloudinary
             const upload = await cloudinary.uploader.upload(avatar);
             group.avatar = upload.secure_url;
         }
@@ -114,6 +128,7 @@ export const updateGroup = async (req, res) => {
             .populate("members", "-password")
             .populate("admin", "-password");
 
+        // push updated group data to all members so their UI reflects the change instantly
         await Promise.all(
             group.members.map(async (memberId) => {
                 const socketId = await getReceiverSocketId(memberId.toString());
@@ -127,7 +142,9 @@ export const updateGroup = async (req, res) => {
     }
 };
 
-// ── Add members (admin only) ──────────────────────────────────────────────────
+// ─── ADD MEMBERS ──────────────────────────────────────────────────────────────
+
+// Admin-only — adds new users to an existing group
 export const addMembers = async (req, res) => {
     try {
         const group = await Group.findById(req.params.id);
@@ -138,6 +155,7 @@ export const addMembers = async (req, res) => {
         const { memberIds } = req.body;
         if (!memberIds?.length) return res.status(400).json({ message: "memberIds required" });
 
+        // filter to only add users who are not already in the group
         const newMembers = memberIds.filter(
             (id) => !group.members.map((m) => m.toString()).includes(id)
         );
@@ -148,6 +166,7 @@ export const addMembers = async (req, res) => {
             .populate("members", "-password")
             .populate("admin", "-password");
 
+        // notify all members (including newly added) so their sidebar updates
         await Promise.all(
             group.members.map(async (memberId) => {
                 const socketId = await getReceiverSocketId(memberId.toString());
@@ -161,7 +180,10 @@ export const addMembers = async (req, res) => {
     }
 };
 
-// ── Remove member (admin only, or self-leave) ─────────────────────────────────
+// ─── REMOVE MEMBER ────────────────────────────────────────────────────────────
+
+// Admin can remove anyone; a regular member can only remove themselves (leave group)
+// If the admin leaves, the next member in the list is automatically promoted to admin
 export const removeMember = async (req, res) => {
     try {
         const group = await Group.findById(req.params.id);
@@ -171,11 +193,12 @@ export const removeMember = async (req, res) => {
         const isAdmin = group.admin.toString() === req.user._id.toString();
         const isSelf = memberId === req.user._id.toString();
 
-        if (!isAdmin && !isSelf)
-            return res.status(403).json({ message: "Not allowed" });
+        // only allow if the requester is an admin OR they are removing themselves
+        if (!isAdmin && !isSelf) return res.status(403).json({ message: "Not allowed" });
 
         group.members = group.members.filter((m) => m.toString() !== memberId);
 
+        // if the admin removed themselves and there are still members, promote the next one
         if (isAdmin && isSelf && group.members.length > 0) {
             group.admin = group.members[0];
         }
@@ -185,9 +208,11 @@ export const removeMember = async (req, res) => {
             .populate("members", "-password")
             .populate("admin", "-password");
 
-        const [removedSocket] = await Promise.all([getReceiverSocketId(memberId)]);
+        // tell the removed user to leave the group on their frontend
+        const removedSocket = await getReceiverSocketId(memberId);
         if (removedSocket) io.to(removedSocket).emit("removedFromGroup", { groupId: group._id });
 
+        // tell remaining members the group membership has changed
         await Promise.all(
             group.members.map(async (m) => {
                 const socketId = await getReceiverSocketId(m.toString());
@@ -201,7 +226,9 @@ export const removeMember = async (req, res) => {
     }
 };
 
-// ── Delete group (admin only) ─────────────────────────────────────────────────
+// ─── DELETE GROUP ─────────────────────────────────────────────────────────────
+
+// Admin-only — notifies all members, then deletes messages from PostgreSQL and the group from MongoDB
 export const deleteGroup = async (req, res) => {
     try {
         const group = await Group.findById(req.params.id);
@@ -209,6 +236,7 @@ export const deleteGroup = async (req, res) => {
         if (group.admin.toString() !== req.user._id.toString())
             return res.status(403).json({ message: "Only admin can delete group" });
 
+        // notify all members BEFORE deleting so they can clear the group from their UI
         await Promise.all(
             group.members.map(async (memberId) => {
                 const socketId = await getReceiverSocketId(memberId.toString());
@@ -216,8 +244,9 @@ export const deleteGroup = async (req, res) => {
             })
         );
 
-        // delete group messages from PostgreSQL
+        // delete all messages for this group from PostgreSQL
         await pool.query(`DELETE FROM dm_messages WHERE group_id = $1`, [group._id.toString()]);
+        // delete the group document from MongoDB
         await Group.findByIdAndDelete(group._id);
 
         res.status(200).json({ message: "Group deleted" });
@@ -226,7 +255,10 @@ export const deleteGroup = async (req, res) => {
     }
 };
 
-// ── Get group messages ────────────────────────────────────────────────────────
+// ─── GET GROUP MESSAGES ───────────────────────────────────────────────────────
+
+// Loads messages for a group — same cursor-based pagination as DMs (30 per page)
+// ?before=<ISO timestamp> to load older messages when user scrolls up
 export const getGroupMessages = async (req, res) => {
     try {
         const group = await Group.findById(req.params.id);
@@ -235,44 +267,39 @@ export const getGroupMessages = async (req, res) => {
         const isMember = group.members.some((m) => m.toString() === req.user._id.toString());
         if (!isMember) return res.status(403).json({ message: "Not a member" });
 
-        // Cursor-based pagination — ?before=<ISO timestamp>
-        // Fetch the 30 messages immediately before the cursor, ordered ascending for UI.
-        // On first load (no cursor) returns the latest 30 messages.
         const { before } = req.query;
         const LIMIT = 30;
-
         let rows;
+
         if (before) {
+            // load 30 messages older than the cursor, flip to ASC for display
             ({ rows } = await pool.query(
                 `SELECT * FROM (
                    SELECT * FROM dm_messages
                    WHERE group_id = $1 AND created_at < $2
-                   ORDER BY created_at DESC
-                   LIMIT $3
-                 ) sub
-                 ORDER BY created_at ASC`,
+                   ORDER BY created_at DESC LIMIT $3
+                 ) sub ORDER BY created_at ASC`,
                 [req.params.id, before, LIMIT]
             ));
         } else {
+            // first load — latest 30 messages flipped to ASC
             ({ rows } = await pool.query(
                 `SELECT * FROM (
                    SELECT * FROM dm_messages
                    WHERE group_id = $1
-                   ORDER BY created_at DESC
-                   LIMIT $2
-                 ) sub
-                 ORDER BY created_at ASC`,
+                   ORDER BY created_at DESC LIMIT $2
+                 ) sub ORDER BY created_at ASC`,
                 [req.params.id, LIMIT]
             ));
         }
 
-        // Fetch sender profiles from MongoDB for the populated shape
+        // messages are in PostgreSQL but sender profiles are in MongoDB
+        // batch-fetch all unique senders and build a lookup map to avoid N+1 queries
         const User = (await import("../models/User.js")).default;
         const senderIds = [...new Set(rows.map((r) => r.sender_id))];
         const senders = await User.find({ _id: { $in: senderIds } }).select("username profilePic");
         const senderMap = Object.fromEntries(senders.map((s) => [s._id.toString(), s]));
 
-        // nextCursor is the oldest message's created_at — client passes it as ?before= next time
         const nextCursor = rows.length === LIMIT ? rows[0].created_at : null;
 
         res.status(200).json({
@@ -285,7 +312,10 @@ export const getGroupMessages = async (req, res) => {
     }
 };
 
-// ── Send group message ────────────────────────────────────────────────────────
+// ─── SEND GROUP MESSAGE ───────────────────────────────────────────────────────
+
+// Saves the message to PostgreSQL then emits it to all other members via socket
+// Members who are offline receive an email notification instead
 export const sendGroupMessage = async (req, res) => {
     try {
         const { text, image, sticker } = req.body;
@@ -309,26 +339,25 @@ export const sendGroupMessage = async (req, res) => {
 
         const { rows } = await pool.query(
             `INSERT INTO dm_messages (sender_id, group_id, text, image, sticker)
-             VALUES ($1, $2, $3, $4, $5)
-             RETURNING *`,
+             VALUES ($1, $2, $3, $4, $5) RETURNING *`,
             [senderId, groupId, text || null, imageUrl || null, sticker || null]
         );
 
-        // Fetch sender profile for populated shape
+        // fetch sender profile from MongoDB for the populated response shape
         const User = (await import("../models/User.js")).default;
         const sender = await User.findById(senderId).select("username profilePic");
         const populated = rowToGroupMessage(rows[0], sender);
 
-        // emit to all OTHER members
+        // deliver to every other member — online via socket, offline via email
         await Promise.all(
             group.members
-                .filter((m) => m.toString() !== senderId)
+                .filter((m) => m.toString() !== senderId) // skip the sender
                 .map(async (memberId) => {
                     const socketId = await getReceiverSocketId(memberId.toString());
                     if (socketId) {
                         io.to(socketId).emit("newGroupMessage", populated);
                     } else {
-                        // Recipient is offline, trigger email notification check (fire-and-forget)
+                        // member is offline — email them (fire-and-forget)
                         sendMessageEmailIfNeeded(
                             memberId.toString(),
                             senderId,
@@ -345,7 +374,10 @@ export const sendGroupMessage = async (req, res) => {
     }
 };
 
-// ── Send group audio message ──────────────────────────────────────────────────
+// ─── SEND GROUP AUDIO MESSAGE ─────────────────────────────────────────────────
+
+// Same flow as sendGroupMessage but the payload is a binary audio file (via multer)
+// We stream the buffer to Cloudinary, store the URL, then broadcast to the group
 export const sendGroupAudioMessage = async (req, res) => {
     try {
         if (!req.file) return res.status(400).json({ message: "Audio file required" });
@@ -359,19 +391,19 @@ export const sendGroupAudioMessage = async (req, res) => {
         const isMember = group.members.some((m) => m.toString() === senderId);
         if (!isMember) return res.status(403).json({ message: "Not a member" });
 
+        // stream the audio buffer to Cloudinary (resource_type "video" is required for audio)
         const { default: streamifier } = await import("streamifier");
         const audioUrl = await new Promise((resolve, reject) => {
             const stream = cloudinary.uploader.upload_stream(
                 { resource_type: "video", folder: "chat_audio" },
-                (err, result) => err ? reject(err) : resolve(result.secure_url)
+                (err, result) => (err ? reject(err) : resolve(result.secure_url))
             );
             streamifier.createReadStream(req.file.buffer).pipe(stream);
         });
 
         const { rows } = await pool.query(
             `INSERT INTO dm_messages (sender_id, group_id, audio)
-             VALUES ($1, $2, $3)
-             RETURNING *`,
+             VALUES ($1, $2, $3) RETURNING *`,
             [senderId, groupId, audioUrl]
         );
 
@@ -379,6 +411,7 @@ export const sendGroupAudioMessage = async (req, res) => {
         const sender = await User.findById(senderId).select("username profilePic");
         const populated = rowToGroupMessage(rows[0], sender);
 
+        // same delivery logic — socket for online, email for offline
         await Promise.all(
             group.members
                 .filter((m) => m.toString() !== senderId)
@@ -387,7 +420,6 @@ export const sendGroupAudioMessage = async (req, res) => {
                     if (socketId) {
                         io.to(socketId).emit("newGroupMessage", populated);
                     } else {
-                        // Recipient is offline, trigger email notification check (fire-and-forget)
                         sendMessageEmailIfNeeded(
                             memberId.toString(),
                             senderId,

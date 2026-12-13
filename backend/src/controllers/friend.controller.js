@@ -3,7 +3,13 @@ import User from "../models/User.js";
 import { io, getReceiverSocketId } from "../lib/socket.js";
 import { sendFriendRequestEmailIfNeeded } from "../lib/notificationHelper.js";
 
-// ── Search users (exclude self + existing friends + pending) ─────────────────
+// ─── SEARCH USERS ─────────────────────────────────────────────────────────────
+
+// Searches users by name or email but filters out:
+//  - the logged-in user themselves
+//  - users they are already friends with
+//  - users who have a pending request (sent or received)
+// This ensures the search results only show people you can actually add
 export const searchUsers = async (req, res) => {
     try {
         const { q } = req.query;
@@ -11,7 +17,7 @@ export const searchUsers = async (req, res) => {
 
         const myId = req.user._id;
 
-        // find accepted friends
+        // get IDs of all accepted friends
         const accepted = await FriendRequest.find({
             status: "accepted",
             $or: [{ sender: myId }, { receiver: myId }],
@@ -20,15 +26,18 @@ export const searchUsers = async (req, res) => {
             r.sender.toString() === myId.toString() ? r.receiver : r.sender
         );
 
-        // find pending/sent requests
+        // get IDs involved in any pending request (both sides)
         const pending = await FriendRequest.find({
             status: "pending",
             $or: [{ sender: myId }, { receiver: myId }],
         });
         const pendingIds = pending.flatMap((r) => [r.sender, r.receiver]);
 
+        // combine all IDs to exclude from search results
         const excludeIds = [...new Set([myId, ...friendIds, ...pendingIds])];
 
+        // $nin = "not in" — excludes all those IDs from the search
+        // $regex with $options:"i" = case-insensitive partial match
         const users = await User.find({
             _id: { $nin: excludeIds },
             isVerified: true,
@@ -47,7 +56,10 @@ export const searchUsers = async (req, res) => {
     }
 };
 
-// ── Get accepted friends ─────────────────────────────────────────────────────
+// ─── GET FRIENDS ──────────────────────────────────────────────────────────────
+
+// Returns all accepted friends for the logged-in user
+// Also cleans up any stale records where the other user was deleted from the DB
 export const getFriends = async (req, res) => {
     try {
         const myId = req.user._id;
@@ -58,26 +70,25 @@ export const getFriends = async (req, res) => {
             .populate("sender", "username profilePic")
             .populate("receiver", "username profilePic");
 
-        // Filter out requests where the other side's user was deleted
-        // (populate returns null when the referenced document no longer exists).
-        // Also auto-delete those stale FriendRequest documents so they never appear again.
         const valid = [];
         const staleIds = [];
 
         for (const r of requests) {
+            // determine which side of the request is the "other" person
             const other = r.sender._id.toString() === myId.toString() ? r.receiver : r.sender;
+
             if (!other || !other._id) {
-                // The other user's document is gone — mark for cleanup
+                // the other user no longer exists in the DB — mark this record for cleanup
                 staleIds.push(r._id);
             } else {
                 valid.push(other);
             }
         }
 
-        // Fire-and-forget cleanup of orphaned FriendRequest rows
+        // delete orphaned records fire-and-forget so it doesn't delay the response
         if (staleIds.length > 0) {
             FriendRequest.deleteMany({ _id: { $in: staleIds } }).catch((err) =>
-                console.error("getFriends: failed to delete stale requests", err.message)
+                console.error("getFriends: stale cleanup failed", err.message)
             );
         }
 
@@ -88,7 +99,9 @@ export const getFriends = async (req, res) => {
     }
 };
 
-// ── Get pending incoming requests ────────────────────────────────────────────
+// ─── GET PENDING REQUESTS ─────────────────────────────────────────────────────
+
+// Returns all incoming friend requests waiting for the logged-in user to respond
 export const getPendingRequests = async (req, res) => {
     try {
         const requests = await FriendRequest.find({
@@ -101,7 +114,9 @@ export const getPendingRequests = async (req, res) => {
     }
 };
 
-// ── Get sent requests ────────────────────────────────────────────────────────
+// ─── GET SENT REQUESTS ────────────────────────────────────────────────────────
+
+// Returns all outgoing friend requests the logged-in user has sent but not yet accepted
 export const getSentRequests = async (req, res) => {
     try {
         const requests = await FriendRequest.find({
@@ -114,7 +129,9 @@ export const getSentRequests = async (req, res) => {
     }
 };
 
-// ── Send friend request ──────────────────────────────────────────────────────
+// ─── SEND FRIEND REQUEST ──────────────────────────────────────────────────────
+
+// Creates a new FriendRequest document and notifies the receiver in real time
 export const sendRequest = async (req, res) => {
     try {
         const senderId = req.user._id;
@@ -127,7 +144,7 @@ export const sendRequest = async (req, res) => {
         const receiverExists = await User.exists({ _id: receiverId });
         if (!receiverExists) return res.status(404).json({ message: "User not found" });
 
-        // check if already friends or request exists
+        // check if any request already exists between these two users in either direction
         const existing = await FriendRequest.findOne({
             $or: [
                 { sender: senderId, receiver: receiverId },
@@ -144,21 +161,21 @@ export const sendRequest = async (req, res) => {
         const request = new FriendRequest({ sender: senderId, receiver: receiverId });
         await request.save();
 
+        // populate sender/receiver profiles so the frontend can display names and avatars
         const populated = await FriendRequest.findById(request._id)
             .populate("sender", "username profilePic")
             .populate("receiver", "username profilePic");
 
-        // notify receiver via socket — getReceiverSocketId is async (Redis lookup)
+        // if the receiver is online, push the notification to their screen in real time
         const receiverSocket = await getReceiverSocketId(receiverId);
-        if (receiverSocket) {
-            io.to(receiverSocket).emit("friendRequest", populated);
-        }
+        if (receiverSocket) io.to(receiverSocket).emit("friendRequest", populated);
 
-        // Fire-and-forget: email notification for offline receiver
+        // if offline, send an email notification (fire-and-forget)
         sendFriendRequestEmailIfNeeded(receiverId, senderId).catch(() => { });
 
         res.status(201).json(populated);
     } catch (err) {
+        // duplicate key error from the unique index — request already exists
         if (err.code === 11000)
             return res.status(400).json({ message: "Request already sent" });
         console.error("sendRequest:", err.message);
@@ -166,11 +183,15 @@ export const sendRequest = async (req, res) => {
     }
 };
 
-// ── Accept or reject request ─────────────────────────────────────────────────
+// ─── RESPOND TO REQUEST ───────────────────────────────────────────────────────
+
+// Handles both accept and reject in one endpoint
+// action = "accept" → status becomes "accepted" → both users are now friends
+// action = "reject" → status becomes "rejected" → sender is notified
 export const respondToRequest = async (req, res) => {
     try {
         const { requestId } = req.params;
-        const { action } = req.body; // "accept" | "reject"
+        const { action } = req.body; // "accept" or "reject"
         const myId = req.user._id;
 
         const request = await FriendRequest.findById(requestId)
@@ -178,8 +199,12 @@ export const respondToRequest = async (req, res) => {
             .populate("receiver", "username profilePic");
 
         if (!request) return res.status(404).json({ message: "Request not found" });
+
+        // only the receiver can respond to a request — not the sender
         if (request.receiver._id.toString() !== myId.toString())
             return res.status(403).json({ message: "Not your request" });
+
+        // prevent responding to a request that was already handled
         if (request.status !== "pending")
             return res.status(400).json({ message: "Request already handled" });
 
@@ -187,11 +212,9 @@ export const respondToRequest = async (req, res) => {
             request.status = "accepted";
             await request.save();
 
-            // notify sender their request was accepted
+            // notify the sender that their request was accepted — updates their UI immediately
             const senderSocket = await getReceiverSocketId(request.sender._id.toString());
-            if (senderSocket) {
-                io.to(senderSocket).emit("friendRequestAccepted", request);
-            }
+            if (senderSocket) io.to(senderSocket).emit("friendRequestAccepted", request);
 
             return res.status(200).json(request);
         }
@@ -200,11 +223,9 @@ export const respondToRequest = async (req, res) => {
             request.status = "rejected";
             await request.save();
 
-            // notify sender their request was rejected so their UI updates instantly
+            // notify the sender so they can remove the pending state from their UI
             const senderSocket = await getReceiverSocketId(request.sender._id.toString());
-            if (senderSocket) {
-                io.to(senderSocket).emit("friendRequestRejected", { requestId: request._id });
-            }
+            if (senderSocket) io.to(senderSocket).emit("friendRequestRejected", { requestId: request._id });
 
             return res.status(200).json({ message: "Request rejected" });
         }

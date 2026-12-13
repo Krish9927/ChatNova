@@ -1,13 +1,3 @@
-/**
- * notificationHelper.js
- * Core logic for email notifications on new messages / friend requests.
- *
- * Rules:
- *  1. Only notify if user has emailNotifications enabled
- *  2. Only notify if user is OFFLINE (no active socket connection)
- *  3. Respect a cooldown (max 1 email per user per 5 minutes) — tracked in Redis
- *  4. All sends are fire-and-forget — errors are logged but never block the API
- */
 import User from "../models/User.js";
 import { getReceiverSocketId } from "./socket.js";
 import { redisClient } from "./redis.js";
@@ -16,62 +6,57 @@ import {
   sendFriendRequestNotification,
 } from "../emails/emailHandler.js";
 
-const COOLDOWN_SECONDS = 300; // 5 minutes
+// How long to wait before sending another email to the same user (5 minutes)
+// Prevents spamming someone who gets many messages in a row
+const COOLDOWN_SECONDS = 300;
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
+// ─── HELPERS ──────────────────────────────────────────────────────────────────
 
-/**
- * Check whether the user should receive an email notification.
- * Returns the User document if yes, null otherwise.
- */
+// Checks all 4 conditions before we send an email notification:
+// 1. User exists in the database
+// 2. User has email notifications turned ON
+// 3. User is currently OFFLINE (no active socket = not in the app right now)
+// 4. We haven't emailed them in the last 5 minutes (cooldown check in Redis)
+// Returns the user document if all checks pass, null if we should skip the email
 async function getNotifiableUser(userId) {
-  // 1. Fetch user
   const user = await User.findById(userId).select("email username emailNotifications");
   if (!user) return null;
 
-  // 2. Check opt-in
+  // user opted out of email notifications
   if (user.emailNotifications === false) return null;
 
-  // 3. Check if online (has an active socket)
+  // user is currently online — they can see the message in real time, no email needed
   const socketId = await getReceiverSocketId(userId.toString());
-  if (socketId) return null; // online → skip email
+  if (socketId) return null;
 
-  // 4. Check cooldown
+  // cooldown active — we already emailed them recently, skip to avoid spam
   const cooldownKey = `email:cooldown:${userId}`;
   const existing = await redisClient.get(cooldownKey);
-  if (existing) return null; // recently emailed → skip
+  if (existing) return null;
 
   return user;
 }
 
-/**
- * Set the cooldown flag in Redis so we don't email the same user too frequently.
- */
+// Sets a Redis key that expires after 5 minutes to enforce the cooldown
 async function setCooldown(userId) {
-  const cooldownKey = `email:cooldown:${userId}`;
   try {
-    await redisClient.set(cooldownKey, "1", { EX: COOLDOWN_SECONDS });
+    await redisClient.set(`email:cooldown:${userId}`, "1", { EX: COOLDOWN_SECONDS });
   } catch (err) {
     console.error("[notify] Failed to set cooldown:", err.message);
   }
 }
 
-// ── Public API ───────────────────────────────────────────────────────────────
+// ─── PUBLIC FUNCTIONS ─────────────────────────────────────────────────────────
 
-/**
- * Send an email notification for a new message (DM or group).
- * Fire-and-forget — never throws.
- *
- * @param {string} receiverId  — MongoDB _id of the recipient
- * @param {string} senderId    — MongoDB _id of the sender
- * @param {string} messagePreview — text content (or emoji like "🎵 Audio message")
- */
+// Called after every DM or group message is saved
+// Only sends an email if the receiver is offline and passes all 4 checks above
+// Fire-and-forget — a failure here never blocks the API response
 export async function sendMessageEmailIfNeeded(receiverId, senderId, messagePreview) {
   try {
     const receiver = await getNotifiableUser(receiverId);
-    if (!receiver) return;
+    if (!receiver) return; // skip — online, opted out, or on cooldown
 
-    // fetch sender name
+    // get the sender's name to show in the email subject
     const sender = await User.findById(senderId).select("username");
     const senderName = sender?.username || "Someone";
 
@@ -82,21 +67,16 @@ export async function sendMessageEmailIfNeeded(receiverId, senderId, messagePrev
       messagePreview || "📎 Attachment"
     );
 
-    await setCooldown(receiverId);
-    console.log(`[notify] Message email sent to ${receiver.email} (from ${senderName})`);
+    await setCooldown(receiverId); // start the 5-minute cooldown
+    console.log(`[notify] Message email sent to ${receiver.email}`);
   } catch (err) {
-    // Fire-and-forget — log but don't propagate
-    console.error(`[notify] sendMessageEmailIfNeeded failed for user ${receiverId}:`, err.message);
+    // never throw — this is always called fire-and-forget
+    console.error(`[notify] sendMessageEmailIfNeeded failed:`, err.message);
   }
 }
 
-/**
- * Send an email notification for a new friend request.
- * Fire-and-forget — never throws.
- *
- * @param {string} receiverId — MongoDB _id of the recipient
- * @param {string} senderId   — MongoDB _id of the sender
- */
+// Called when a friend request is sent
+// Same logic — only emails the receiver if they are offline and not on cooldown
 export async function sendFriendRequestEmailIfNeeded(receiverId, senderId) {
   try {
     const receiver = await getNotifiableUser(receiverId);
@@ -112,8 +92,8 @@ export async function sendFriendRequestEmailIfNeeded(receiverId, senderId) {
     );
 
     await setCooldown(receiverId);
-    console.log(`[notify] Friend request email sent to ${receiver.email} (from ${senderName})`);
+    console.log(`[notify] Friend request email sent to ${receiver.email}`);
   } catch (err) {
-    console.error(`[notify] sendFriendRequestEmailIfNeeded failed for user ${receiverId}:`, err.message);
+    console.error(`[notify] sendFriendRequestEmailIfNeeded failed:`, err.message);
   }
 }
