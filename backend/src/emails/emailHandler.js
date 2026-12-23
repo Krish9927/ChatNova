@@ -1,3 +1,4 @@
+import { sendViaGmailAPI, isGmailAPIConfigured } from "../lib/gmail.js";
 import { transporter, MAIL_FROM } from "../lib/nodemailer.js";
 import {
   createWelcomeEmailTemplate,
@@ -9,22 +10,29 @@ import { ENV } from "../lib/env.js";
 
 // ─── CORE SEND HELPER ─────────────────────────────────────────────────────────
 //
-// Sends via Gmail SMTP (nodemailer). Works on all production servers.
-// SMTP port 587 may be blocked on some local ISP networks — that is a
-// local dev limitation only and does not affect production.
+// Priority:
+//   1. Gmail REST API via OAuth2 (HTTPS/443) — works on every network
+//   2. Nodemailer Gmail SMTP (port 587) — fallback for environments without OAuth2 configured
 
 async function sendEmail({ to, subject, html }) {
-  console.log(`[email] Sending "${subject}" → ${to}`);
+  if (isGmailAPIConfigured()) {
+    console.log(`[email] Sending "${subject}" → ${to} via Gmail API`);
+    try {
+      const msgId = await sendViaGmailAPI({ to, subject, html });
+      console.log(`[email] Sent OK. Gmail id: ${msgId}`);
+      return;
+    } catch (err) {
+      console.error(`[email] Gmail API failed: ${err.message} — trying SMTP fallback`);
+    }
+  }
+
+  // SMTP fallback
+  console.log(`[email] Sending "${subject}" → ${to} via Gmail SMTP`);
   try {
-    const info = await transporter.sendMail({
-      from: MAIL_FROM,
-      to,
-      subject,
-      html,
-    });
+    const info = await transporter.sendMail({ from: MAIL_FROM, to, subject, html });
     console.log(`[email] Sent OK. MessageId: ${info.messageId}`);
   } catch (err) {
-    console.error(`[email] FAILED to send to ${to}:`, err.message);
+    console.error(`[email] SMTP failed: ${err.message}`);
     throw err;
   }
 }
@@ -41,8 +49,6 @@ export const sendWelcomeEmail = async (email, name) => {
 
 // ─── OTP EMAIL ────────────────────────────────────────────────────────────────
 
-// purpose: "verify" → signup email verification
-//          "reset"  → forgot password reset
 export const sendOtpEmail = async (email, name, otp, purpose) => {
   const subject = purpose === "verify"
     ? "ChatNova — Your email verification OTP"
