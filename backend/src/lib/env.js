@@ -24,6 +24,9 @@ export const ENV = {
     SMTP_PORT: process.env.SMTP_PORT,
     SMTP_USER: process.env.SMTP_USER,
     SMTP_PASS: process.env.SMTP_PASS,
+    // Dev-only: Resend free tier with onboarding@resend.dev can only deliver to
+    // the account owner's address. Set this to redirect all emails in development.
+    RESEND_DEV_OVERRIDE_EMAIL: process.env.RESEND_DEV_OVERRIDE_EMAIL,
 };
 
 // ── Startup environment check ──────────────────────────────────────────────
