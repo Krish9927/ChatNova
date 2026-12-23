@@ -15,10 +15,10 @@ function rowToMessage(row) {
     _id: row.id,
     senderId: row.sender_id,
     receiverId: row.receiver_id,
-    groupId: row.group_id,   // null for DMs, set for group messages
+    groupId: row.group_id,     // null for DMs, set for group messages
     text: row.text,
-    image: row.image,        // Cloudinary URL or null
-    audio: row.audio,        // Cloudinary URL or null
+    image: row.image,          // Cloudinary URL or null
+    audio: row.audio,          // Cloudinary URL or null
     sticker: row.sticker,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -63,29 +63,38 @@ export const getMessagesByUserId = async (req, res) => {
     let rows;
 
     if (before) {
-      // user scrolled up — load 30 messages that are older than the cursor timestamp
-      // DESC + LIMIT gets the right 30 rows, then we flip to ASC so they display top-to-bottom
+      // load 30 messages older than the cursor, then flip to ASC for display
+      // NOTE: both OR conditions must include the created_at < $3 filter
+      //       so the whole WHERE is wrapped correctly with parentheses
       ({ rows } = await pool.query(
         `SELECT * FROM (
-                   SELECT * FROM dm_messages
-                   WHERE (sender_id = $1 AND receiver_id = $2)
-                      OR (sender_id = $2 AND receiver_id = $1)
-                     AND created_at < $3
-                   ORDER BY created_at DESC
-                   LIMIT $4
-                 ) sub ORDER BY created_at ASC`,
+           SELECT * FROM dm_messages
+           WHERE (
+             (sender_id = $1 AND receiver_id = $2)
+             OR
+             (sender_id = $2 AND receiver_id = $1)
+           )
+           AND created_at < $3
+           ORDER BY created_at DESC
+           LIMIT $4
+         ) sub
+         ORDER BY created_at ASC`,
         [myId, otherId, before, LIMIT]
       ));
     } else {
       // first load — get the most recent 30 messages, then flip to ASC for display
       ({ rows } = await pool.query(
         `SELECT * FROM (
-                   SELECT * FROM dm_messages
-                   WHERE (sender_id = $1 AND receiver_id = $2)
-                      OR (sender_id = $2 AND receiver_id = $1)
-                   ORDER BY created_at DESC
-                   LIMIT $3
-                 ) sub ORDER BY created_at ASC`,
+           SELECT * FROM dm_messages
+           WHERE (
+             (sender_id = $1 AND receiver_id = $2)
+             OR
+             (sender_id = $2 AND receiver_id = $1)
+           )
+           ORDER BY created_at DESC
+           LIMIT $3
+         ) sub
+         ORDER BY created_at ASC`,
         [myId, otherId, LIMIT]
       ));
     }
@@ -130,7 +139,8 @@ export const sendMessage = async (req, res) => {
     // persist the message to PostgreSQL
     const { rows } = await pool.query(
       `INSERT INTO dm_messages (sender_id, receiver_id, text, image, sticker)
-             VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING *`,
       [senderId, receiverId, text || null, imageUrl || null, sticker || null]
     );
 
@@ -161,29 +171,49 @@ export const sendMessage = async (req, res) => {
 
 // ─── GET CHAT PARTNERS ────────────────────────────────────────────────────────
 
-// Returns the list of users the logged-in user has exchanged DMs with
-// This powers the "Recent Chats" sidebar list on the frontend
+// Returns the list of users the logged-in user has exchanged DMs with,
+// sorted by the most recent message timestamp (newest first).
+// Each entry includes a lastMessageAt field so the frontend can maintain
+// real-time sort order without re-fetching.
 export const getChatPartners = async (req, res) => {
   try {
     const loggedInUserId = req.user._id.toString();
 
-    // CASE statement: whichever side of the conversation is NOT us is the partner
-    // WHERE receiver_id IS NOT NULL and group_id IS NULL = only DMs, not group messages
+    // For each partner, also grab the latest message timestamp so the
+    // frontend can sort chats by recency and bubble chats up on new messages.
     const { rows } = await pool.query(
-      `SELECT DISTINCT
-               CASE WHEN sender_id = $1 THEN receiver_id ELSE sender_id END AS partner_id
-             FROM dm_messages
-             WHERE receiver_id IS NOT NULL
-               AND group_id IS NULL
-               AND (sender_id = $1 OR receiver_id = $1)`,
+      `SELECT
+         CASE WHEN sender_id = $1 THEN receiver_id ELSE sender_id END AS partner_id,
+         MAX(created_at) AS last_message_at
+       FROM dm_messages
+       WHERE receiver_id IS NOT NULL
+         AND group_id IS NULL
+         AND (sender_id = $1 OR receiver_id = $1)
+       GROUP BY partner_id
+       ORDER BY last_message_at DESC`,
       [loggedInUserId]
     );
 
     const partnerIds = rows.map((r) => r.partner_id);
+    // Build a lookup of partnerId → lastMessageAt so we can attach it after
+    // fetching the MongoDB User documents.
+    const lastMessageAtMap = {};
+    rows.forEach((r) => { lastMessageAtMap[r.partner_id] = r.last_message_at; });
+
     // messages are in PostgreSQL but user profiles are in MongoDB — fetch profiles here
     const chatPartners = await User.find({ _id: { $in: partnerIds } }).select("-password");
 
-    res.status(200).json(chatPartners);
+    // Merge the lastMessageAt timestamp into each User object and preserve the
+    // ORDER BY from the SQL query (mongoose returns in arbitrary order).
+    const sorted = partnerIds
+      .map((id) => {
+        const user = chatPartners.find((u) => u._id.toString() === id);
+        if (!user) return null;
+        return { ...user.toObject(), lastMessageAt: lastMessageAtMap[id] };
+      })
+      .filter(Boolean);
+
+    res.status(200).json(sorted);
   } catch (error) {
     console.error("Error in getChatPartners:", error.message);
     res.status(500).json({ error: "Internal server error" });
@@ -225,7 +255,8 @@ export const sendAudioMessage = async (req, res) => {
     // save message row with the audio URL — text, image, sticker are null for audio messages
     const { rows } = await pool.query(
       `INSERT INTO dm_messages (sender_id, receiver_id, audio)
-             VALUES ($1, $2, $3) RETURNING *`,
+       VALUES ($1, $2, $3)
+       RETURNING *`,
       [senderId, receiverId, result.secure_url]
     );
 

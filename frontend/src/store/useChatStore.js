@@ -64,10 +64,24 @@ export const useChatStore = create((set, get) => ({
   unreadDM: {},
   // typing indicator: { [userId]: true } — users currently typing to me
   typingUsers: {},
+  // pinned DM chat IDs, persisted across sessions
+  pinnedChats: JSON.parse(localStorage.getItem("chatNova_pinnedChats") || "[]"),
 
   toggleSound: () => {
     localStorage.setItem("isSoundEnabled", !get().isSoundEnabled);
     set({ isSoundEnabled: !get().isSoundEnabled });
+  },
+
+  // Toggle pin/unpin for a DM chat. Pinned IDs are persisted in localStorage.
+  togglePinChat: (userId) => {
+    set((s) => {
+      const already = s.pinnedChats.includes(userId);
+      const updated = already
+        ? s.pinnedChats.filter((id) => id !== userId)
+        : [...s.pinnedChats, userId];
+      localStorage.setItem("chatNova_pinnedChats", JSON.stringify(updated));
+      return { pinnedChats: updated };
+    });
   },
 
   setActiveTab: (tab) => set({ activeTab: tab }),
@@ -216,6 +230,20 @@ export const useChatStore = create((set, get) => ({
         messages: state.messages.map((m) => (m._id === tempId ? res.data : m)),
       }));
 
+      // Bubble the recipient to the top of the chat list (update lastMessageAt)
+      const now = new Date().toISOString();
+      set((s) => {
+        const exists = s.chats.some((c) => c._id === selectedUser._id);
+        const updated = exists
+          ? s.chats.map((c) => c._id === selectedUser._id ? { ...c, lastMessageAt: now } : c)
+          : [{ ...selectedUser, lastMessageAt: now }, ...s.chats];
+        return {
+          chats: [...updated].sort(
+            (a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0)
+          ),
+        };
+      });
+
       // Invalidate cache when new message sent
       localStorage.removeItem(CACHE_KEY);
     } catch (error) {
@@ -233,6 +261,10 @@ export const useChatStore = create((set, get) => ({
     socket.on("newMessage", (newMessage) => {
       const { selectedUser } = get();
       const senderId = newMessage.senderId;
+      const authUser = useAuthStore.getState().authUser;
+
+      // The "partner" for this message — the other side of the conversation
+      const partnerId = senderId === authUser?._id ? newMessage.receiverId : senderId;
 
       if (selectedUser && senderId === selectedUser._id) {
         // conversation is open — append message
@@ -246,6 +278,20 @@ export const useChatStore = create((set, get) => ({
           },
         }));
       }
+
+      // Bubble the partner's chat to the top of the list (re-sort by lastMessageAt)
+      set((s) => {
+        const msgTime = newMessage.createdAt || new Date().toISOString();
+        const exists = s.chats.some((c) => c._id === partnerId);
+        const updated = exists
+          ? s.chats.map((c) => c._id === partnerId ? { ...c, lastMessageAt: msgTime } : c)
+          : s.chats; // if the partner isn't in the list yet, let the next fetch add them
+        return {
+          chats: [...updated].sort(
+            (a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0)
+          ),
+        };
+      });
 
       // Invalidate cache when new message received
       localStorage.removeItem(CACHE_KEY);
