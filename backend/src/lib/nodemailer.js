@@ -27,12 +27,17 @@ if (ENV.SMTP_HOST) {
         };
     }
 } else {
-    console.log(`[email] Configuring standard Gmail SMTP service for user: ${ENV.GMAIL_USER}`);
+    // Trim both values — Gmail App Passwords are sometimes copied with spaces between
+    // groups (e.g. "abcd efgh ijkl mnop") and nodemailer will silently fail auth if
+    // any whitespace survives into the credentials.
+    const gmailUser = (ENV.GMAIL_USER || "").trim();
+    const gmailPass = (ENV.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "");
+    console.log(`[email] Configuring standard Gmail SMTP service for user: ${gmailUser}`);
     transportOptions = {
         service: "gmail",
         auth: {
-            user: ENV.GMAIL_USER,
-            pass: ENV.GMAIL_APP_PASSWORD, // Gmail App Password (not your real password)
+            user: gmailUser,
+            pass: gmailPass,
         },
     };
 }
@@ -41,5 +46,5 @@ export const transporter = nodemailer.createTransport(transportOptions);
 
 export const MAIL_FROM = ENV.SMTP_HOST
     ? `ChatNova <${ENV.EMAIL_FROM || "no-reply@chatnova.local"}>`
-    : `ChatNova <${ENV.GMAIL_USER}>`;
+    : `ChatNova <${(ENV.GMAIL_USER || "").trim()}>`;
 

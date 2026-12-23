@@ -49,6 +49,8 @@ export const useGroupStore = create((set, get) => ({
     groupNextCursor: null,        // ISO timestamp — null means no more pages
     // unread group counts: { [groupId]: count }
     unreadGroup: {},
+    // pinned group IDs, persisted across sessions
+    pinnedGroups: JSON.parse(localStorage.getItem("chatNova_pinnedGroups") || "[]"),
 
     setSelectedGroup: (group) => {
         if (group) {
@@ -67,6 +69,18 @@ export const useGroupStore = create((set, get) => ({
             const unreadGroup = { ...s.unreadGroup };
             delete unreadGroup[groupId];
             return { unreadGroup };
+        });
+    },
+
+    // Toggle pin/unpin for a group. Pinned IDs are persisted in localStorage.
+    togglePinGroup: (groupId) => {
+        set((s) => {
+            const already = s.pinnedGroups.includes(groupId);
+            const updated = already
+                ? s.pinnedGroups.filter((id) => id !== groupId)
+                : [...s.pinnedGroups, groupId];
+            localStorage.setItem("chatNova_pinnedGroups", JSON.stringify(updated));
+            return { pinnedGroups: updated };
         });
     },
 
@@ -229,6 +243,21 @@ export const useGroupStore = create((set, get) => ({
             set((s) => ({
                 groupMessages: s.groupMessages.map((m) => m._id === tempId ? res.data : m),
             }));
+
+            // Bubble the group to the top after sending
+            const now = res.data.createdAt || new Date().toISOString();
+            set((s) => {
+                const updated = s.groups.map((g) =>
+                    g._id === groupId ? { ...g, lastMessageAt: now } : g
+                );
+                return {
+                    groups: [...updated].sort(
+                        (a, b) =>
+                            new Date(b.lastMessageAt || b.updatedAt || 0) -
+                            new Date(a.lastMessageAt || a.updatedAt || 0)
+                    ),
+                };
+            });
         } catch (err) {
             set((s) => ({ groupMessages: s.groupMessages.filter((m) => m._id !== tempId) }));
             toast.error(err.response?.data?.message || "Could not send message");
@@ -284,6 +313,21 @@ export const useGroupStore = create((set, get) => ({
                     },
                 }));
             }
+
+            // Bubble the group to the top of the list (re-sort by lastMessageAt)
+            set((s) => {
+                const msgTime = msg.createdAt || new Date().toISOString();
+                const updated = s.groups.map((g) =>
+                    g._id === msgGroupId ? { ...g, lastMessageAt: msgTime } : g
+                );
+                return {
+                    groups: [...updated].sort(
+                        (a, b) =>
+                            new Date(b.lastMessageAt || b.updatedAt || 0) -
+                            new Date(a.lastMessageAt || a.updatedAt || 0)
+                    ),
+                };
+            });
 
             // sound only for received messages
             const authUser = useAuthStore.getState().authUser;
