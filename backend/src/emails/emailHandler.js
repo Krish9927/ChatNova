@@ -1,4 +1,3 @@
-import { resendClient, sender, isResendConfigured } from "../lib/resend.js";
 import { transporter, MAIL_FROM } from "../lib/nodemailer.js";
 import {
   createWelcomeEmailTemplate,
@@ -10,50 +9,23 @@ import { ENV } from "../lib/env.js";
 
 // ─── CORE SEND HELPER ─────────────────────────────────────────────────────────
 //
-// Strategy:
-//   1. Try Resend first (uses HTTPS/443 — never blocked by firewalls or ISPs)
-//   2. Fall back to Nodemailer/Gmail SMTP only if Resend is not configured
-//
-// This avoids the common issue where SMTP ports 465/587 are blocked by the
-// host network, causing silent hangs or "successful" logs with no email sent.
+// Sends via Gmail SMTP (nodemailer). Works on all production servers.
+// SMTP port 587 may be blocked on some local ISP networks — that is a
+// local dev limitation only and does not affect production.
 
 async function sendEmail({ to, subject, html }) {
-  // In development, Resend's onboarding@resend.dev sender can only deliver to
-  // the Resend account owner's verified address. Override the recipient so emails
-  // actually arrive. In production this override is not set, so real emails go out.
-  const devOverride = ENV.NODE_ENV !== "production" && ENV.RESEND_DEV_OVERRIDE_EMAIL?.trim();
-  const effectiveTo = devOverride || to;
-
-  if (devOverride && devOverride !== to) {
-    console.log(`[email] DEV override: redirecting ${to} → ${effectiveTo}`);
-  }
-
-  if (isResendConfigured()) {
-    // ── Resend path (preferred) ───────────────────────────────────────────
-    console.log(`[email] Sending to ${effectiveTo} via Resend`);
-    const { data, error } = await resendClient.emails.send({
-      from: `${sender.name} <${sender.email}>`,
-      to: effectiveTo,
+  console.log(`[email] Sending "${subject}" → ${to}`);
+  try {
+    const info = await transporter.sendMail({
+      from: MAIL_FROM,
+      to,
       subject,
       html,
     });
-
-    if (error) {
-      console.error(`[email] Resend FAILED to send to ${to}:`, error.message || JSON.stringify(error));
-      throw new Error(error.message || "Resend send failed");
-    }
-
-    console.log(`[email] Sent via Resend. Id: ${data?.id}`);
-  } else {
-    // ── Nodemailer fallback (Gmail SMTP) ──────────────────────────────────
-    console.log(`[email] Resend not configured — falling back to Gmail SMTP for ${effectiveTo}`);
-    try {
-      const info = await transporter.sendMail({ from: MAIL_FROM, to: effectiveTo, subject, html });
-      console.log(`[email] Sent via Gmail SMTP. MessageId: ${info.messageId}`);
-    } catch (err) {
-      console.error(`[email] Gmail SMTP FAILED to send to ${effectiveTo}:`, err.message);
-      throw err;
-    }
+    console.log(`[email] Sent OK. MessageId: ${info.messageId}`);
+  } catch (err) {
+    console.error(`[email] FAILED to send to ${to}:`, err.message);
+    throw err;
   }
 }
 
@@ -69,8 +41,8 @@ export const sendWelcomeEmail = async (email, name) => {
 
 // ─── OTP EMAIL ────────────────────────────────────────────────────────────────
 
-// purpose: "verify" → email verification OTP after signup
-//          "reset"  → password reset OTP after forgotPassword
+// purpose: "verify" → signup email verification
+//          "reset"  → forgot password reset
 export const sendOtpEmail = async (email, name, otp, purpose) => {
   const subject = purpose === "verify"
     ? "ChatNova — Your email verification OTP"
